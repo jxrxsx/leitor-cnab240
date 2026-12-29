@@ -1,500 +1,680 @@
 import CATALOG from './catalog.js';
-import { parseCnab, formatNumeric, cut } from './parser.js';
+import { parseCnab, formatNumeric } from './parser.js';
+import { buildMovements, formatDate, movementsToCsv, normalizeSearch } from './movements.js';
 
-const $ = (sel) => document.querySelector(sel);
-const els = {
-  empty: $('#empty'),
-  dropzone: $('#dropzone'),
-  workspace: $('#workspace'),
-  fileInput: $('#file-input'),
-  sampleBtn: $('#sample-btn'),
-  summary: $('#summary'),
-  issues: $('#issues'),
-  tree: $('#tree'),
-  recordHead: $('#record-head'),
-  fieldDetail: $('#field-detail'),
-  stripScroll: $('#strip-scroll'),
-  ruler: $('#ruler'),
-  chars: $('#chars'),
-  blocks: $('#blocks'),
-  filter: $('#field-filter'),
-  fieldsBody: $('#fields-body'),
-  manualVersion: $('#manual-version'),
-  toast: $('#toast'),
+const root = document.getElementById('app');
+
+const ICONS = {
+  upload: '<svg viewBox="0 0 24 24"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg>',
+  table: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M9 10v10"/></svg>',
+  file: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  download: '<svg viewBox="0 0 24 24"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>',
+  close: '<svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
 };
+
+const COLUMNS = [
+  { key: 'lineNumber', label: 'Linha' },
+  { key: 'name', label: 'Nome' },
+  { key: 'cpfCnpj', label: 'CPF/CNPJ' },
+  { key: 'bank', label: 'Banco' },
+  { key: 'agency', label: 'Agência' },
+  { key: 'account', label: 'Conta' },
+  { key: 'amount', label: 'Valor', cls: 'text-right' },
+  { key: 'document', label: 'Documento' },
+  { key: 'status', label: 'Status' },
+];
+
+const PAGE_SIZES = [25, 50, 100, 250];
+const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
 const state = {
   data: null,
   fileName: '',
-  recordLine: null,
-  fieldIndex: null,
-  filter: '',
+  movements: [],
+  totals: null,
+  view: 'movimentos',
+  query: '',
+  lotFilter: 'todos',
+  occFilter: 'todos',
+  page: 1,
+  pageSize: 50,
+  sort: 'lineNumber',
+  asc: true,
+  selectedId: null,
+  message: 'Pronto para importar um arquivo.',
 };
 
 // ---------------------------------------------------------------- helpers ---
 
-function esc(s) {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
 }
 
-function displayChar(ch) {
-  return ch === ' ' ? '·' : ch;
+function formatTime(raw) {
+  const v = String(raw ?? '').trim();
+  return /^\d{6}$/.test(v) ? `${v.slice(0, 2)}:${v.slice(2, 4)}:${v.slice(4, 6)}` : '';
 }
 
-function formatDate(iso) {
-  // 19122026 -> 19/12/2026
-  if (!/^\d{8}$/.test(iso)) return iso || '—';
-  return `${iso.slice(0, 2)}/${iso.slice(2, 4)}/${iso.slice(4)}`;
+function setMessage(text) {
+  state.message = text;
+  const el = root.querySelector('.topbar p');
+  if (el) el.textContent = text;
 }
 
-function formatTime(hhmmss) {
-  if (!/^\d{6}$/.test(hhmmss)) return hhmmss || '—';
-  return `${hhmmss.slice(0, 2)}:${hhmmss.slice(2, 4)}:${hhmmss.slice(4)}`;
+function displayFieldValue(field) {
+  const value = String(field.value ?? '').trim();
+  if (!value) return '—';
+  if (field.type === 'Num' && field.decimals != null && field.decimals > 0) {
+    return formatNumeric(field.value, field.decimals);
+  }
+  if (/^Data\b/i.test(field.label) && /^\d{8}$/.test(value)) return formatDate(value) || value;
+  return value.replace(/\s+/g, ' ');
 }
 
-let toastTimer = null;
-function toast(message) {
-  els.toast.textContent = message;
-  els.toast.classList.remove('hidden');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.add('hidden'), 3200);
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand('copy');
+  area.remove();
 }
 
-function hueFor(index) {
-  return Math.round((index * 137.508 + 210) % 360);
-}
+// ---------------------------------------------------------------- carga ---
 
-function recordHref(rec) {
-  return `${rec.layoutTitle} · ${rec.code || 's/ código'}`;
-}
-
-// ------------------------------------------------------------- carregar ---
-
-async function loadFromFile(file) {
+async function loadFile(file) {
   if (!file) return;
   try {
-    const buf = await file.arrayBuffer();
-    const text = new TextDecoder('windows-1252').decode(buf);
+    const buffer = await file.arrayBuffer();
+    const text = new TextDecoder('windows-1252').decode(buffer);
     loadText(text, file.name);
   } catch (err) {
     console.error(err);
-    toast('Não foi possível ler o arquivo: ' + err.message);
+    setMessage(`Não foi possível ler o arquivo: ${err.message || err}`);
   }
 }
 
 async function loadSample() {
   try {
-    const res = await fetch(new URL('../samples/exemplo-pagamentos-cnab240.txt', import.meta.url));
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const buf = await res.arrayBuffer();
-    const text = new TextDecoder('windows-1252').decode(buf);
+    const response = await fetch(new URL('../samples/exemplo-pagamentos-cnab240.txt', import.meta.url));
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const buffer = await response.arrayBuffer();
+    const text = new TextDecoder('windows-1252').decode(buffer);
     loadText(text, 'exemplo-pagamentos-cnab240.txt');
   } catch (err) {
     console.error(err);
-    toast('Não foi possível carregar o exemplo: ' + err.message);
+    setMessage(`Não foi possível carregar o exemplo: ${err.message || err}`);
   }
 }
 
 function loadText(text, name) {
   const data = parseCnab(text, CATALOG);
-  if (!data.records.length) {
-    toast('O arquivo está vazio.');
-    return;
-  }
+  const built = buildMovements(data);
   state.data = data;
   state.fileName = name || 'arquivo';
-  state.fieldIndex = null;
-  state.filter = '';
-  els.filter.value = '';
-  const first = data.records.find((r) => r.kind === 'fileHeader') || data.records[0];
-  state.recordLine = first.lineNumber;
-  els.empty.classList.add('hidden');
-  els.workspace.classList.remove('hidden');
+  state.movements = built.movements;
+  state.totals = built.totals;
+  state.view = 'movimentos';
+  state.query = '';
+  state.lotFilter = 'todos';
+  state.occFilter = 'todos';
+  state.page = 1;
+  state.sort = 'lineNumber';
+  state.asc = true;
+  state.selectedId = null;
+  state.message = data.summary.totalRegistros
+    ? `${data.summary.totalRegistros} registro(s) importado(s). ${built.movements.length} movimento(s).`
+    : 'O arquivo está vazio.';
   renderAll();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-// --------------------------------------------------------------- render ---
+// ------------------------------------------------------------ sidebar ---
+
+function sidebarHtml() {
+  const d = state.data;
+  const s = d?.summary;
+  const bancoNome = s ? String(s.bancoNome || '').trim() : '';
+  const brandTitle = bancoNome || 'Leitor CNAB 240';
+  const brandSub = s && s.banco ? `Banco ${s.banco}` : `FEBRABAN V${CATALOG.version}`;
+  const tipo = s?.remessaRetorno === '1' ? 'Remessa' : s?.remessaRetorno === '2' ? 'Retorno' : '—';
+  const geracao = s ? [formatDate(s.dataGeracao), formatTime(s.horaGeracao)].filter(Boolean).join(' ') : '';
+  const segments = state.totals ? Object.entries(state.totals.segments) : [];
+
+  return `
+    <div class="brand">
+      <span class="brand-mark">240</span>
+      <div><strong>${esc(brandTitle)}</strong><small>${esc(brandSub)}</small></div>
+    </div>
+    <label class="drop-zone">
+      <input id="file-input" type="file" accept=".txt,.rem,.ret,.cnab,.240,text/plain" />
+      <span class="icon">${ICONS.upload}</span>
+      <strong>Selecionar CNAB</strong>
+      <small>ou arraste .txt, .rem, .ret</small>
+    </label>
+    <nav class="nav">
+      <button type="button" data-view="movimentos" class="${state.view === 'movimentos' ? 'active' : ''}"><span class="icon">${ICONS.table}</span>Movimentos</button>
+      <button type="button" data-view="estrutura" class="${state.view === 'estrutura' ? 'active' : ''}"><span class="icon">${ICONS.file}</span>Estrutura</button>
+    </nav>
+    <div class="side-section">
+      <span class="side-title">Arquivo</span>
+      <div class="side-row"><span>Empresa</span><strong>${esc(s?.empresa || '—')}</strong></div>
+      <div class="side-row"><span>Tipo</span><strong>${esc(tipo)}</strong></div>
+      <div class="side-row"><span>Geração</span><strong>${esc(geracao || '—')}</strong></div>
+      <div class="side-row"><span>Lotes</span><strong>${d ? d.lotes.length : '—'}</strong></div>
+      <div class="side-row"><span>Registros</span><strong>${d ? d.summary.totalRegistros : '—'}</strong></div>
+    </div>
+    ${segments.length ? `<div class="side-section side-segments">
+      <span class="side-title">Segmentos (detalhe)</span>
+      ${segments.map(([seg, count]) => `<div class="side-row"><span>Segmento ${esc(seg)}</span><strong>${count}</strong></div>`).join('')}
+    </div>` : ''}
+    <button type="button" class="ghost-button" id="sample-btn">Carregar exemplo</button>
+    <small class="version">Fonte: FEBRABAN 240 · V${esc(CATALOG.version)}</small>
+  `;
+}
+
+// -------------------------------------------------------------- views ---
+
+function statsHtml() {
+  const d = state.data;
+  const totals = state.totals;
+  const items = [
+    ['Registros', d ? d.summary.totalRegistros : 0, 'Total lido do arquivo'],
+    ['Movimentos', totals ? totals.count : 0, 'Detalhes agrupados'],
+    ['Valor', brl.format(totals ? totals.value : 0), 'Soma dos valores'],
+    ['Ocorrências', totals ? totals.withError : 0, 'Com código de erro'],
+  ];
+  return items
+    .map(([label, value, hint]) => `<section class="stat"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(hint)}</small></section>`)
+    .join('');
+}
+
+function emptyHtml() {
+  return `
+    <section class="empty">
+      <span class="icon">${ICONS.file}</span>
+      <h2>Abra um arquivo CNAB 240</h2>
+      <p>Selecione um arquivo na barra lateral ou arraste-o para a janela. A leitura acontece só no navegador.</p>
+      <p>Use <strong>Carregar exemplo</strong> para ver uma remessa de pagamentos.</p>
+    </section>
+  `;
+}
+
+function filteredMovements() {
+  const query = normalizeSearch(state.query);
+  const list = state.movements.filter((m) => {
+    if (state.lotFilter !== 'todos' && m.lot !== state.lotFilter) return false;
+    const hasError = m.occurrences.success === false;
+    if (state.occFilter === 'com' && !hasError) return false;
+    if (state.occFilter === 'sem' && hasError) return false;
+    if (query && !m.searchText.includes(query)) return false;
+    return true;
+  });
+
+  const key = state.sort;
+  const dir = state.asc ? 1 : -1;
+  list.sort((a, b) => {
+    let va = sortValue(a, key);
+    let vb = sortValue(b, key);
+    let cmp;
+    if (typeof va === 'number' && typeof vb === 'number') {
+      cmp = va - vb;
+    } else {
+      va = String(va ?? '').toLowerCase();
+      vb = String(vb ?? '').toLowerCase();
+      cmp = va < vb ? -1 : va > vb ? 1 : 0;
+    }
+    return cmp * dir || a.lineNumber - b.lineNumber;
+  });
+  return list;
+}
+
+function sortValue(movement, key) {
+  if (key === 'amount' || key === 'lineNumber') return movement[key];
+  if (key === 'status') return movement.occurrences.success === false ? 1 : 0;
+  return movement[key] || '';
+}
+
+function thHtml(column) {
+  const active = state.sort === column.key;
+  const cls = ['sortable', column.cls || '', active ? 'sort-active' : ''].filter(Boolean).join(' ');
+  return `<th class="${cls}" data-sort="${column.key}" title="Ordenar por ${esc(column.label)}">${esc(column.label)}${active ? (state.asc ? ' ▲' : ' ▼') : ''}</th>`;
+}
+
+function rowHtml(m) {
+  const selected = state.selectedId === m.id ? ' selected' : '';
+  const issue = m.occurrences.success === false ? ' issue' : '';
+  const title = m.status.title;
+  const segs = m.segmentsLabel ? ` · ${esc(m.segmentsLabel)}` : '';
+  return `
+    <tr class="${selected}${issue}" data-movement="${esc(m.id)}" title="${esc(title)}">
+      <td>${m.lineNumber}</td>
+      <td><strong>${esc(m.name || '—')}</strong><small>Lote ${esc(m.lotLabel || '—')} · Seq ${esc(m.sequence || '—')}${segs}</small></td>
+      <td>${esc(m.cpfCnpj || '—')}</td>
+      <td>${esc(m.bank || '—')}</td>
+      <td>${esc(m.agency || '—')}</td>
+      <td>${esc(m.account || '—')}</td>
+      <td class="text-right"><strong>${esc(m.amountFormatted || '—')}</strong><small>${esc(m.date || '')}</small></td>
+      <td>${esc(m.document || m.ourNumber || '—')}</td>
+      <td><span class="badge ${m.status.kind}">${esc(m.status.label)}</span></td>
+    </tr>
+  `;
+}
+
+function tableHtml(list) {
+  const total = list.length;
+  const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+  if (state.page > totalPages) state.page = totalPages;
+  const start = (state.page - 1) * state.pageSize;
+  const items = list.slice(start, start + state.pageSize);
+  const rows = items.map(rowHtml).join('');
+  const emptyText = state.movements.length
+    ? 'Nenhum movimento corresponde aos filtros.'
+    : 'O arquivo não tem registros de detalhe.';
+
+  return `
+    <div class="table-shell">
+      <table>
+        <thead><tr>${COLUMNS.map(thHtml).join('')}</tr></thead>
+        <tbody>${rows || `<tr><td colspan="${COLUMNS.length}" class="muted-cell">${emptyText}</td></tr>`}</tbody>
+      </table>
+    </div>
+    <div class="pagination">
+      <span>${total} de ${state.movements.length} movimento${state.movements.length === 1 ? '' : 's'}</span>
+      <div>
+        <button type="button" data-page="prev" ${state.page <= 1 ? 'disabled' : ''}>Anterior</button>
+        <strong>${state.page} / ${totalPages}</strong>
+        <button type="button" data-page="next" ${state.page >= totalPages ? 'disabled' : ''}>Próxima</button>
+      </div>
+    </div>
+  `;
+}
+
+function toolbarHtml(hasResults) {
+  const lots = [...new Set(state.movements.map((m) => m.lot))]
+    .filter(Boolean)
+    .sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+  const lotOptions = lots
+    .map((lot) => {
+      const label = String(lot).replace(/^0+(?=\d)/, '');
+      return `<option value="${esc(lot)}" ${state.lotFilter === lot ? 'selected' : ''}>Lote ${esc(label)}</option>`;
+    })
+    .join('');
+
+  return `
+    <div class="toolbar">
+      <label class="search-box">
+        <span class="icon">${ICONS.search}</span>
+        <input id="search" type="search" value="${esc(state.query)}" placeholder="Buscar por nome, CPF/CNPJ, banco, agência, conta, valor, documento..." autocomplete="off" />
+      </label>
+      <select id="lot-filter" aria-label="Filtrar por lote">
+        <option value="todos" ${state.lotFilter === 'todos' ? 'selected' : ''}>Todos os lotes</option>
+        ${lotOptions}
+      </select>
+      <select id="occ-filter" aria-label="Filtrar por ocorrência de retorno" title="Filtrar por ocorrência de retorno">
+        <option value="todos" ${state.occFilter === 'todos' ? 'selected' : ''}>Todas</option>
+        <option value="com" ${state.occFilter === 'com' ? 'selected' : ''}>Com erro</option>
+        <option value="sem" ${state.occFilter === 'sem' ? 'selected' : ''}>Sem erro</option>
+      </select>
+      <select id="page-size" aria-label="Itens por página">
+        ${PAGE_SIZES.map((n) => `<option value="${n}" ${state.pageSize === n ? 'selected' : ''}>${n}/pág</option>`).join('')}
+      </select>
+      <button type="button" class="icon-button" id="export-csv" title="Exportar CSV" ${hasResults ? '' : 'disabled'}>${ICONS.download}</button>
+    </div>
+  `;
+}
+
+function movementsViewHtml() {
+  if (!state.data) return emptyHtml();
+  const list = filteredMovements();
+  return toolbarHtml(list.length > 0) + `<div id="movements-content">${tableHtml(list)}</div>`;
+}
+
+function fieldCardHtml(title, record) {
+  const fields = (record.fields || [])
+    .map((f) => {
+      const pos = f.from === f.to ? `${f.from}` : `${f.from}-${f.to}`;
+      return `<div title="Posição ${pos}"><span>${esc(f.label)}</span><strong>${esc(displayFieldValue(f))}</strong></div>`;
+    })
+    .join('');
+  return `<section class="info-card"><h3>${esc(title)}</h3><div class="field-grid">${fields}</div></section>`;
+}
+
+function structureViewHtml() {
+  if (!state.data) return emptyHtml();
+  const d = state.data;
+  const cards = [];
+  if (d.fileHeader) cards.push(fieldCardHtml('Header do arquivo', d.fileHeader));
+  for (const lot of d.lotes) {
+    if (lot.header) cards.push(fieldCardHtml(`Header do lote ${lot.numero}`, lot.header));
+  }
+  for (const lot of d.lotes) {
+    if (lot.trailer) cards.push(fieldCardHtml(`Trailer do lote ${lot.numero}`, lot.trailer));
+  }
+  if (d.fileTrailer) cards.push(fieldCardHtml('Trailer do arquivo', d.fileTrailer));
+  if (!cards.length) {
+    return `<section class="empty"><h2>Sem registros de estrutura</h2><p>O arquivo não tem header ou trailer reconhecidos.</p></section>`;
+  }
+  return `<div class="cards-grid">${cards.join('')}</div>`;
+}
+
+function viewHtml() {
+  return state.view === 'estrutura' ? structureViewHtml() : movementsViewHtml();
+}
+
+// ------------------------------------------------------------- details ---
+
+function occurrenceHtml(movement) {
+  const o = movement.occurrences;
+  if (o.success === null) return '';
+  const items = o.descriptions.map((d) => `<li><b>${esc(d.code)}</b><span>${esc(d.text)}</span></li>`).join('');
+  if (o.success) {
+    return `<div class="occurrence-ok"><span>Ocorrência de retorno</span><ul>${items}</ul></div>`;
+  }
+  return `<div class="occurrence-alert"><span>Ocorrência de retorno</span><strong>${esc(o.codes.join(' '))}</strong><ul>${items}</ul></div>`;
+}
+
+function recordHtml(record) {
+  const fields = (record.fields || [])
+    .map((f) => {
+      const pos = f.from === f.to ? `${f.from}` : `${f.from}-${f.to}`;
+      return `<div>
+        <span>${pos}</span>
+        <strong>${esc(f.label)}</strong>
+        <em>${esc(displayFieldValue(f))}</em>
+        <code>${esc(f.value || '')}</code>
+      </div>`;
+    })
+    .join('');
+  const segmentSuffix = record.segmentKey && !String(record.layoutTitle).includes(`Segmento ${record.segmentKey}`)
+    ? ` · Segmento ${esc(record.segmentKey)}`
+    : '';
+  return `
+    <section class="detail-record">
+      <h3>Linha ${record.lineNumber} · ${esc(record.layoutTitle)}${segmentSuffix}</h3>
+      <div class="field-table">${fields}</div>
+      <details>
+        <summary>Linha bruta do arquivo</summary>
+        <pre>${esc(record.raw)}</pre>
+      </details>
+    </section>
+  `;
+}
+
+function detailsHtml() {
+  const m = state.selectedId ? state.movements.find((x) => x.id === state.selectedId) : null;
+  if (!m) return '';
+  const o = m.occurrences;
+  const serviceText = m.serviceCode ? `${m.serviceCode}${m.serviceName ? ` - ${m.serviceName}` : ''}` : '—';
+  const formText = m.paymentFormCode ? `${m.paymentFormCode}${m.paymentFormName ? ` - ${m.paymentFormName}` : ''}` : '—';
+  const rows = [
+    ['Linha do arquivo', m.lineNumber],
+    ['Tipo', m.typeName || '—'],
+    ['Lote / sequência', `${m.lotLabel || '—'}${m.sequence ? ` / ${m.sequence}` : ''}`],
+    ['Segmentos', m.segmentsLabel || m.segment || '—'],
+    ['CPF/CNPJ', m.cpfCnpj || '—'],
+    ['Banco', m.bank || '—'],
+    ['Agência / conta', `${m.agency || '—'} / ${m.account || '—'}`],
+    ['Valor', m.amountFormatted || '—'],
+    ['Data', m.date || '—'],
+    ['Documento', m.document || '—'],
+    ['Nosso número', m.ourNumber || '—'],
+    ['Tipo de serviço', serviceText],
+    ['Forma de lançamento', formText],
+    ['Ocorrências', o.codes.length ? o.codes.join(' ') : '—'],
+  ];
+
+  return `
+    <div class="details-header">
+      <div><span>Movimento selecionado</span><strong>${esc(m.name || `Movimento ${m.lineNumber}`)}</strong></div>
+      <button type="button" class="icon-button" id="close-details" title="Fechar">${ICONS.close}</button>
+    </div>
+    <div class="details-actions">
+      <button type="button" id="copy-summary"><span class="icon">${ICONS.copy}</span>Copiar resumo</button>
+    </div>
+    <div class="summary-list">
+      ${rows.map(([label, value]) => `<div><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`).join('')}
+    </div>
+    ${occurrenceHtml(m)}
+    ${m.records.map(recordHtml).join('')}
+  `;
+}
+
+function movementLine(m) {
+  return [
+    `Linha ${m.lineNumber}`,
+    `Lote ${m.lotLabel || '—'}${m.sequence ? ` Seq ${m.sequence}` : ''}`,
+    m.typeName || '',
+    m.segmentsLabel ? `Segmentos ${m.segmentsLabel}` : '',
+    m.name || 'Sem nome',
+    m.cpfCnpj || 'CPF/CNPJ nao informado',
+    `Banco ${m.bank || '-'}`,
+    `Ag ${m.agency || '-'}`,
+    `Conta ${m.account || '-'}`,
+    m.amountFormatted || '',
+    m.date ? `Data ${m.date}` : '',
+    m.document ? `Doc ${m.document}` : '',
+    m.occurrences.success === false
+      ? `Ocorrencias ${m.occurrences.codes.join(' ')}`
+      : m.occurrences.success
+        ? 'Sem erro'
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
+async function copySummary() {
+  const m = state.movements.find((x) => x.id === state.selectedId);
+  if (!m) return;
+  try {
+    await copyText(movementLine(m));
+    setMessage('Resumo do movimento copiado.');
+  } catch (err) {
+    setMessage(`Não foi possível copiar: ${err.message || err}`);
+  }
+}
+
+// ------------------------------------------------------------- render ---
+
+function renderDetails() {
+  const host = root.querySelector('#details');
+  const shell = root.querySelector('#shell');
+  if (!host) return;
+  host.innerHTML = detailsHtml();
+  if (shell) shell.classList.toggle('has-details', !!state.selectedId);
+}
+
+function syncNav() {
+  root.querySelectorAll('.nav [data-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === state.view);
+  });
+}
 
 function renderAll() {
-  renderSummary();
-  renderIssues();
-  renderTree();
-  renderRecord();
-}
-
-function renderSummary() {
-  const { data, fileName } = state;
-  const s = data.summary;
-  const tipo = s.remessaRetorno === '1' ? 'Remessa' : s.remessaRetorno === '2' ? 'Retorno' : '—';
-  const lotes = data.lotes.length;
-  els.summary.innerHTML = `
-    <h2>Arquivo</h2>
-    <div class="file-name" title="${esc(fileName)}">${esc(fileName)}</div>
-    <dl>
-      <dt>Banco</dt><dd>${esc(s.banco || '—')}${s.bancoNome ? ' · ' + esc(s.bancoNome) : ''}</dd>
-      <dt>Empresa</dt><dd>${esc(s.empresa || '—')}</dd>
-      <dt>Geração</dt><dd>${esc(formatDate(s.dataGeracao))} ${esc(s.horaGeracao ? formatTime(s.horaGeracao) : '')}</dd>
-      <dt>Tipo</dt><dd>${tipo}</dd>
-    </dl>
-    <div class="stats">
-      <div class="stat"><b>${lotes}</b><span>lote${lotes === 1 ? '' : 's'}</span></div>
-      <div class="stat"><b>${s.totalRegistros}</b><span>registro${s.totalRegistros === 1 ? '' : 's'}</span></div>
-      <div class="stat ${s.linhasInvalidas ? 'bad' : ''}"><b>${s.linhasInvalidas}</b><span>linha${s.linhasInvalidas === 1 ? '' : 's'} fora do padrão</span></div>
+  root.innerHTML = `
+    <div class="app-shell" id="shell">
+      <aside class="sidebar" id="sidebar">${sidebarHtml()}</aside>
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <span class="eyebrow">Leitor CNAB 240 · FEBRABAN V${esc(CATALOG.version)}</span>
+            <h1>${esc(state.fileName || 'Análise local de remessa e retorno')}</h1>
+          </div>
+          <p>${esc(state.message)}</p>
+        </header>
+        <div class="stats-grid" id="stats">${statsHtml()}</div>
+        <div id="view">${viewHtml()}</div>
+      </main>
+      <aside class="details-panel" id="details"></aside>
     </div>
   `;
+  renderDetails();
 }
 
-function renderIssues() {
-  const issues = state.data.issues;
-  const errors = issues.filter((i) => i.level === 'error').length;
-  const warns = issues.length - errors;
-  let body;
-  if (!issues.length) {
-    body = '<ul class="issue-list"><li class="issue ok">Nenhum problema de estrutura encontrado no arquivo.</li></ul>';
-  } else {
-    const items = issues
-      .slice()
-      .sort((a, b) => (a.lineNumber || 0) - (b.lineNumber || 0))
-      .map(
-        (i) => `<li class="issue ${i.level}">${i.lineNumber ? `<span class="ln">L${i.lineNumber}</span>` : ''}<span>${esc(i.message)}</span></li>`
-      )
-      .join('');
-    body = `<ul class="issue-list">${items}</ul>`;
-  }
-  els.issues.innerHTML = `<h2>Validação${issues.length ? `<span class="count">${errors} erro${errors === 1 ? '' : 's'} · ${warns} aviso${warns === 1 ? '' : 's'}</span>` : ''}</h2>${body}`;
+function renderMovementsContent() {
+  const list = filteredMovements();
+  const host = root.querySelector('#movements-content');
+  if (host) host.innerHTML = tableHtml(list);
+  const exportBtn = root.querySelector('#export-csv');
+  if (exportBtn) exportBtn.disabled = list.length === 0;
 }
 
-function treeItem(rec, { indent = false } = {}) {
-  const active = rec.lineNumber === state.recordLine ? ' active' : '';
-  const indentCls = indent ? ' detail' : '';
-  let badge = `Tipo ${esc(rec.tipo)}`;
-  let title = '';
-  let sub = '';
-  if (rec.kind === 'fileHeader' || rec.kind === 'fileTrailer') {
-    title = rec.kindLabel;
-    sub = rec.layoutTitle;
-  } else if (rec.kind === 'lotHeader') {
-    title = `Lote ${esc(rec.lote)} · Serviço ${esc(rec.service || '??')}`;
-    sub = state.data.catalogServiceName(rec) || rec.layoutTitle;
-  } else if (rec.kind === 'lotTrailer') {
-    title = `Trailer do lote ${esc(rec.lote)}`;
-    sub = rec.layoutTitle;
-  } else if (rec.kind === 'detail') {
-    badge = `Seg. ${esc(rec.segmentKey || rec.segmento || '?')}`;
-    title = `Segmento ${esc(rec.segmentKey || rec.segmento || '?')}`;
-    sub = rec.layoutTitle.replace(/^Registro Detalhe\s*[-–]?\s*/i, '');
-  } else {
-    title = rec.kindLabel;
-    sub = rec.layoutTitle;
-  }
-  const flag = rec.issues && rec.issues.length ? ' ⚠' : '';
-  return `<button type="button" class="tree-item ${rec.kind}${indentCls}${active}" data-line="${rec.lineNumber}">
-      <span class="ln">L${rec.lineNumber}</span>
-      <span class="name"><b>${esc(title)}${flag}</b><small>${esc(sub)}</small></span>
-      <span class="badge">${badge}</span>
-    </button>`;
+function switchView(view) {
+  state.view = view === 'estrutura' ? 'estrutura' : 'movimentos';
+  state.page = 1;
+  syncNav();
+  const host = root.querySelector('#view');
+  if (host) host.innerHTML = viewHtml();
 }
 
-function renderTree() {
-  const data = state.data;
-  // binding auxiliar usado por treeItem
-  data.catalogServiceName = (rec) => {
-    const lot = data.lotes.find((l) => l.numero === rec.lote);
-    return lot ? lot.serviceName : '';
-  };
-  const parts = [];
-  let lastLote = null;
-  for (const rec of data.records) {
-    const isDetailLike = rec.kind === 'detail' || rec.kind === 'lotInitial' || rec.kind === 'lotFinal';
-    if (isDetailLike && lastLote !== rec.lote) {
-      // não deveria acontecer (detalhe antes do header), mas mantém a ordem
-      parts.push('<div class="tree-sep"></div>');
-      lastLote = rec.lote;
-    }
-    if (rec.kind === 'lotHeader') {
-      if (parts.length) parts.push('<div class="tree-sep"></div>');
-      lastLote = rec.lote;
-    }
-    if (rec.kind === 'fileTrailer' && parts.length) parts.push('<div class="tree-sep"></div>');
-    parts.push(treeItem(rec, { indent: isDetailLike }));
-  }
-  els.tree.innerHTML = `<h2>Registros</h2><div class="tree-inner">${parts.join('')}</div>`;
-}
-
-function currentRecord() {
-  if (!state.data) return null;
-  return state.data.records.find((r) => r.lineNumber === state.recordLine) || null;
-}
-
-function renderRecord() {
-  const rec = currentRecord();
-  if (!rec) return;
-
-  // ---- cabeçalho do registro
-  const chips = [];
-  chips.push(`<span class="chip">Linha ${rec.lineNumber}</span>`);
-  chips.push(`<span class="chip">Tipo ${esc(rec.tipo)} · ${esc(rec.kindLabel)}</span>`);
-  if (rec.lote && rec.lote !== '0000' && rec.lote !== '9999') chips.push(`<span class="chip">Lote ${esc(rec.lote)}</span>`);
-  if (rec.segmentKey) chips.push(`<span class="chip seg">Segmento ${esc(rec.segmentKey)}</span>`);
-  if (rec.service) {
-    const svc = CATALOG.services[rec.service] || '';
-    chips.push(`<span class="chip num">Serviço ${esc(rec.service)}${svc ? ' · ' + esc(svc) : ''}</span>`);
-  }
-  if (rec.sectionName) chips.push(`<span class="chip">${esc(rec.sectionName)}</span>`);
-  if (rec.length !== 240) chips.push(`<span class="chip" style="background:#fdeef0;color:#c0283a">${rec.length} posições</span>`);
-  const notes = (rec.issues || []).map((m) => `<div class="note">⚠ ${esc(m)}</div>`).join('');
-  els.recordHead.innerHTML = `<h2>${esc(rec.layoutTitle)}</h2><div class="chips">${chips.join('')}</div>${notes}`;
-
-  renderStrip(rec);
-  renderFieldDetail(rec);
-  renderFieldsTable(rec);
-}
-
-function renderStrip(rec) {
-  // régua: 1, 11, 21, ... 231
-  let ruler = '';
-  for (let start = 1; start <= 240; start += 10) {
-    ruler += `<span class="tick">${start}</span>`;
-  }
-  els.ruler.innerHTML = ruler;
-
-  // caracteres
-  let chars = '';
-  for (let col = 1; col <= 240; col++) {
-    const ch = col <= rec.raw.length ? rec.raw[col - 1] : ' ';
-    const isSpace = ch === ' ';
-    chars += `<span class="ch${isSpace ? ' space' : ''}" data-col="${col}">${esc(displayChar(ch))}</span>`;
-  }
-  els.chars.innerHTML = chars;
-
-  // blocos de campos
-  let blocks = '';
-  rec.fields.forEach((f, i) => {
-    const left = (f.from - 1) * 10;
-    const width = (f.to - f.from + 1) * 10;
-    const narrow = width < 34 ? ' narrow' : '';
-    const numCls = f.type === 'Num' ? ' num' : '';
-    const title = `${f.code || '—'} · ${f.label} · posições ${f.from}–${f.to} · ${f.type}${f.decimals != null ? ' ' + f.digits + ',' + f.decimals : ' ' + f.digits}`;
-    blocks += `<button type="button" class="fblock${numCls}${narrow}" data-index="${i}" title="${esc(title)}"
-        style="left:${left}px;width:${width}px;--hue:${hueFor(i)}">
-        <span class="fb-code">${esc(f.code || '—')}</span>
-        <span class="fb-label">${esc(f.label)}</span>
-      </button>`;
+function selectMovement(id) {
+  state.selectedId = id;
+  root.querySelectorAll('#movements-content tr[data-movement]').forEach((tr) => {
+    tr.classList.toggle('selected', tr.dataset.movement === String(id));
   });
-  els.blocks.innerHTML = blocks;
-
-  els.stripScroll.scrollLeft = 0;
-  applySelection(rec);
+  renderDetails();
 }
 
-function renderFieldDetail(rec) {
-  const f = state.fieldIndex != null ? rec.fields[state.fieldIndex] : null;
-  if (!f) {
-    els.fieldDetail.innerHTML = `<p class="placeholder">Selecione um campo no mapa de posições ou na tabela abaixo para ver os detalhes. O registro tem <b>${rec.fields.length}</b> campo${rec.fields.length === 1 ? '' : 's'} mapeado${rec.fields.length === 1 ? '' : 's'} no manual.</p>`;
-    return;
-  }
-  const interpretable = f.type === 'Num' && f.decimals != null && f.decimals > 0;
-  const interpreted = interpretable ? formatNumeric(f.value, f.decimals) : null;
-  const shownValue = f.value.length ? f.value.replace(/ /g, '␣') : '';
-  const fmt = f.type === 'Num'
-    ? `Numérico · ${f.digits}${f.decimals != null ? ' inteiros + ' + f.decimals + ' decimais' : ' dígitos'}`
-    : `Alfanumérico · ${f.digits} posiç${f.digits === 1 ? 'ão' : 'ões'}`;
-  const meta = [];
-  meta.push(`<span>Posição: <b>${f.from}${f.to !== f.from ? '–' + f.to : ''}</b></span>`);
-  meta.push(`<span>Formato: <b>${esc(fmt)}</b></span>`);
-  meta.push(`<span>Default: <b>${f.default ? esc(f.default) : '—'}</b></span>`);
-  meta.push(`<span>Referência no manual: <b>${f.ref ? esc(f.ref) : '—'}</b></span>`);
-  if (interpreted != null) meta.push(`<span>Valor interpretado: <b class="fd-interp">${esc(interpreted)}</b></span>`);
-
-  els.fieldDetail.innerHTML = `
-    <div class="fd-top">
-      <span class="fd-code">${esc(f.code || 'sem código')}</span>
-      <span class="fd-pos">pos. ${f.from}${f.to !== f.from ? '–' + f.to : ''} (${f.to - f.from + 1})</span>
-      <h3>${esc(f.label)}</h3>
-    </div>
-    <div class="fd-value">${shownValue ? esc(shownValue) : '<span style="color:#a3aec4">(vazio)</span>'}</div>
-    <div class="fd-meta">${meta.join('')}</div>
-  `;
-}
-
-function renderFieldsTable(rec) {
-  const q = state.filter.trim().toLowerCase();
-  const rows = [];
-  rec.fields.forEach((f, i) => {
-    if (q) {
-      const hay = `${f.code} ${f.label} ${f.value} ${f.from} ${f.to} ${f.ref}`.toLowerCase();
-      if (!hay.includes(q)) return;
-    }
-    const selected = state.fieldIndex === i ? ' class="sel"' : '';
-    const rawVal = f.value.replace(/ /g, '·');
-    const empty = f.value.trim() === '';
-    const fmt = f.type === 'Num'
-      ? `Num ${f.digits}${f.decimals != null ? ',' + f.decimals : ''}`
-      : `Alfa ${f.digits}`;
-    rows.push(`<tr data-index="${i}"${selected}>
-        <td class="code">${esc(f.code || '—')}</td>
-        <td class="pos">${f.from}${f.to !== f.from ? '–' + f.to : ''}</td>
-        <td class="desc">${esc(f.label)}</td>
-        <td class="val${empty ? ' empty' : ''}" title="${esc(f.value)}">${empty ? '(vazio)' : esc(rawVal)}</td>
-        <td class="fmt">${esc(fmt)}</td>
-        <td class="ref">${esc(f.ref || '—')}</td>
-      </tr>`);
-  });
-  els.fieldsBody.innerHTML = rows.length
-    ? rows.join('')
-    : `<tr><td colspan="6" class="empty-row">Nenhum campo corresponde ao filtro "${esc(state.filter)}".</td></tr>`;
-}
-
-// ----------------------------------------------------------- seleção ------
-
-function applySelection(rec) {
-  // blocos
-  els.blocks.querySelectorAll('.fblock').forEach((el) => {
-    el.classList.toggle('sel', Number(el.dataset.index) === state.fieldIndex);
-  });
-  // caracteres
-  const sel = state.fieldIndex != null ? rec.fields[state.fieldIndex] : null;
-  els.chars.querySelectorAll('.ch').forEach((el) => {
-    const col = Number(el.dataset.col);
-    el.classList.toggle('sel', !!sel && col >= sel.from && col <= sel.to);
-  });
-  // linhas da tabela
-  els.fieldsBody.querySelectorAll('tr[data-index]').forEach((tr) => {
-    tr.classList.toggle('sel', Number(tr.dataset.index) === state.fieldIndex);
-  });
-}
-
-function selectField(index, { scrollTable = false, scrollStrip = false } = {}) {
-  const rec = currentRecord();
-  if (!rec) return;
-  state.fieldIndex = index;
-  applySelection(rec);
-  renderFieldDetail(rec);
-
-  if (scrollStrip && index != null) {
-    const f = rec.fields[index];
-    const left = (f.from - 1) * 10;
-    const right = f.to * 10;
-    const box = els.stripScroll;
-    const pad = 24;
-    if (left - pad < box.scrollLeft) {
-      box.scrollTo({ left: Math.max(0, left - pad), behavior: 'smooth' });
-    } else if (right + pad > box.scrollLeft + box.clientWidth) {
-      box.scrollTo({ left: right + pad - box.clientWidth, behavior: 'smooth' });
-    }
-  }
-  if (scrollTable && index != null) {
-    const tr = els.fieldsBody.querySelector(`tr[data-index="${index}"]`);
-    if (tr) {
-      const wrap = tr.closest('.table-wrap');
-      const top = tr.offsetTop;
-      if (top < wrap.scrollTop + 34 || top + tr.offsetHeight > wrap.scrollTop + wrap.clientHeight) {
-        wrap.scrollTo({ top: Math.max(0, top - 40), behavior: 'smooth' });
-      }
-    }
-  }
-}
-
-function selectRecord(lineNumber) {
-  if (state.recordLine === lineNumber) return;
-  state.recordLine = lineNumber;
-  state.fieldIndex = null;
-  state.filter = '';
-  els.filter.value = '';
-  renderTree();
-  renderRecord();
+function exportCsv() {
+  const list = filteredMovements();
+  if (!list.length) return;
+  const csv = `\uFEFF${movementsToCsv(list)}`;
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `cnab240-movimentos-${stamp}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setMessage(`${list.length} movimento(s) exportado(s) para CSV.`);
 }
 
 // ------------------------------------------------------------- eventos ---
 
-els.fileInput.addEventListener('change', (e) => {
-  const file = e.target.files && e.target.files[0];
-  loadFromFile(file);
-  e.target.value = '';
-});
+root.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
 
-els.sampleBtn.addEventListener('click', loadSample);
+  const viewBtn = target.closest('[data-view]');
+  if (viewBtn) {
+    switchView(viewBtn.dataset.view);
+    return;
+  }
 
-['dragenter', 'dragover'].forEach((evt) => {
-  els.dropzone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    els.dropzone.classList.add('drag');
-  });
-});
-['dragleave', 'drop'].forEach((evt) => {
-  els.dropzone.addEventListener(evt, (e) => {
-    e.preventDefault();
-    els.dropzone.classList.remove('drag');
-  });
-});
-els.dropzone.addEventListener('drop', (e) => {
-  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  loadFromFile(file);
-});
-// impede o navegador de abrir o arquivo se solto fora da área
-['dragover', 'drop'].forEach((evt) => {
-  window.addEventListener(evt, (e) => {
-    e.preventDefault();
-    if (evt === 'drop' && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0] && state.data) {
-      // fora da dropzone (que está oculta): ainda assim carrega
-      loadFromFile(e.dataTransfer.files[0]);
+  const sortTh = target.closest('th[data-sort]');
+  if (sortTh) {
+    const key = sortTh.dataset.sort;
+    if (state.sort === key) state.asc = !state.asc;
+    else {
+      state.sort = key;
+      state.asc = true;
     }
-  });
-});
+    renderMovementsContent();
+    return;
+  }
 
-els.tree.addEventListener('click', (e) => {
-  const btn = e.target.closest('.tree-item');
-  if (!btn) return;
-  selectRecord(Number(btn.dataset.line));
-});
+  const pageBtn = target.closest('[data-page]');
+  if (pageBtn && !pageBtn.disabled) {
+    const totalPages = Math.max(1, Math.ceil(filteredMovements().length / state.pageSize));
+    state.page = pageBtn.dataset.page === 'prev'
+      ? Math.max(1, state.page - 1)
+      : Math.min(totalPages, state.page + 1);
+    renderMovementsContent();
+    return;
+  }
 
-els.blocks.addEventListener('click', (e) => {
-  const btn = e.target.closest('.fblock');
-  if (btn) selectField(Number(btn.dataset.index), { scrollTable: true });
-});
+  const row = target.closest('tr[data-movement]');
+  if (row) {
+    selectMovement(row.dataset.movement);
+    return;
+  }
 
-els.blocks.addEventListener('mouseover', (e) => {
-  const btn = e.target.closest('.fblock');
-  const rec = currentRecord();
-  if (!btn || !rec) return;
-  const f = rec.fields[Number(btn.dataset.index)];
-  els.chars.querySelectorAll('.ch.hover').forEach((el) => el.classList.remove('hover'));
-  for (let c = f.from; c <= f.to; c++) {
-    const el = els.chars.querySelector(`.ch[data-col="${c}"]`);
-    if (el) el.classList.add('hover');
+  if (target.closest('#close-details')) {
+    selectMovement(null);
+    return;
+  }
+  if (target.closest('#copy-summary')) {
+    copySummary();
+    return;
+  }
+  if (target.closest('#export-csv')) {
+    exportCsv();
+    return;
+  }
+  if (target.closest('#sample-btn')) {
+    loadSample();
   }
 });
-els.blocks.addEventListener('mouseout', () => {
-  els.chars.querySelectorAll('.ch.hover').forEach((el) => el.classList.remove('hover'));
+
+root.addEventListener('change', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+
+  if (target.id === 'file-input') {
+    const file = target.files?.[0];
+    target.value = '';
+    if (file) loadFile(file);
+  } else if (target.id === 'lot-filter') {
+    state.lotFilter = target.value;
+    state.page = 1;
+    renderMovementsContent();
+  } else if (target.id === 'occ-filter') {
+    state.occFilter = target.value;
+    state.page = 1;
+    renderMovementsContent();
+  } else if (target.id === 'page-size') {
+    state.pageSize = Number(target.value) || 50;
+    state.page = 1;
+    renderMovementsContent();
+  }
 });
 
-els.chars.addEventListener('click', (e) => {
-  const ch = e.target.closest('.ch');
-  const rec = currentRecord();
-  if (!ch || !rec) return;
-  const col = Number(ch.dataset.col);
-  const idx = rec.fields.findIndex((f) => col >= f.from && col <= f.to);
-  if (idx >= 0) selectField(idx, { scrollTable: true });
+root.addEventListener('input', (event) => {
+  const target = event.target;
+  if (target instanceof HTMLElement && target.id === 'search') {
+    state.query = target.value;
+    state.page = 1;
+    renderMovementsContent();
+  }
 });
 
-els.fieldsBody.addEventListener('click', (e) => {
-  const tr = e.target.closest('tr[data-index]');
-  if (!tr) return;
-  selectField(Number(tr.dataset.index), { scrollStrip: true });
+let dragDepth = 0;
+window.addEventListener('dragenter', (event) => {
+  if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes('Files')) return;
+  dragDepth += 1;
+  root.querySelector('.drop-zone')?.classList.add('dragging');
+});
+window.addEventListener('dragover', (event) => {
+  event.preventDefault();
+});
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) root.querySelector('.drop-zone')?.classList.remove('dragging');
+});
+window.addEventListener('drop', (event) => {
+  event.preventDefault();
+  dragDepth = 0;
+  root.querySelector('.drop-zone')?.classList.remove('dragging');
+  const file = event.dataTransfer?.files?.[0];
+  if (file) loadFile(file);
 });
 
-els.filter.addEventListener('input', () => {
-  state.filter = els.filter.value;
-  const rec = currentRecord();
-  if (rec) renderFieldsTable(rec);
-});
-
-// inicialização
-if (els.manualVersion && CATALOG.version) {
-  els.manualVersion.textContent = 'V' + CATALOG.version;
-}
+renderAll();

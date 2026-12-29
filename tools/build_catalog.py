@@ -51,11 +51,31 @@ def extract_tables(text):
         r"^(?:(.*?)\s+)?(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})\s*([\d-]+)?\s+(Num|Alfa)\s*(.*?)\s*$")
     title_re = re.compile(r"^\s*(Registro (Header|Trailer|Detalhe|Inicial|Final|Saldo)[^\(]{0,120})")
     sec_re = re.compile(r"^\s*(3\.\d(?:\.\d)?)\s*[-\u2013\u2014]?\s*(.+?)\s*$")
+    inline_title_re = re.compile(
+        r"^\s*(3\.\d(?:\.\d)?)\s*[-\u2013\u2014]\s*(?P<desc>.+?)\s+"
+        r"(?P<title>Registro (?:Header|Trailer|Detalhe|Inicial|Final|Saldo)[^\(]{0,120})\s*$")
+    inline_code_re = re.compile(r"(?<=\s)(\d{2}\.[0-9A-Za-z]{1,8})(?=\s)")
+
+    def expand_codes(raw_lines):
+        """Separa linhas que trazem mais de um campo na mesma linha do PDF."""
+        out = []
+        for l in raw_lines:
+            starts = [m.start() for m in inline_code_re.finditer(l)]
+            if not starts or not code_re.match(l):
+                out.append(l)
+                continue
+            prev = 0
+            for pos in starts:
+                out.append(l[prev:pos].rstrip())
+                prev = pos
+            out.append(l[prev:].rstrip())
+        return out
 
     tables = []
     cur_table = None
     cur = None
     last_section = None
+    just_section = False
 
     def flush():
         nonlocal cur
@@ -63,17 +83,31 @@ def extract_tables(text):
             cur_table["rawfields"].append(cur)
         cur = None
 
-    for l in lines:
+    for l in expand_codes(lines):
         m = title_re.match(l)
-        if m:
+        mi = None if m else inline_title_re.match(l)
+        mcont = None
+        if not m and not mi and just_section:
+            mcont = re.search(r"(Registro (?:Header|Trailer|Detalhe|Inicial|Final|Saldo)[^\(]{0,120})", l)
+        if m or mi or mcont:
             flush()
-            cur_table = {"title": fixtext(m.group(1)), "section": last_section, "rawfields": []}
+            if mi:
+                last_section = fixtext(mi.group(1) + " - " + mi.group("desc"))
+                title = mi.group("title")
+            elif mcont:
+                title = mcont.group(1)
+            else:
+                title = m.group(1)
+            cur_table = {"title": fixtext(title), "section": last_section, "rawfields": []}
             tables.append(cur_table)
+            just_section = False
             continue
+        just_section = False
         ms = sec_re.match(l)
         flat = l.replace("\u2013", "-").replace("\u2014", "-")
         if ms and len(l) < 120 and not re.search(r"\d\s+\d\s+\d", l) and ms.group(2)[:1].isupper():
             last_section = fixtext(l)
+            just_section = True
         mc = code_re.match(l) if cur_table is not None else None
         if mc:
             fc = mc.group(1)
@@ -208,9 +242,12 @@ SECTIONS = {
 
 SERVICE_SECTION = {
     "01": "3.2.2", "03": "3.2.3", "04": "3.3.2", "05": "3.4.2", "06": "3.6.2",
-    "07": "3.7.2", "08": "3.8.2", "09": "3.8.2", "11": "3.8.2", "12": "3.8.2",
-    "13": "3.8.2", "14": "3.1.4", "25": "3.9.2", "26": "3.9.2", "29": "3.2.4",
-    "35": "3.1.5", "36": "3.1.5", "40": "3.5.2", "41": "3.5.2",
+    "07": "3.7.2", "08": "3.8.2", "09": "3.8.2", "10": "3.1.2", "11": "3.8.2",
+    "12": "3.8.2", "13": "3.8.2", "14": "3.1.4", "20": "3.1.2", "22": "3.1.4",
+    "23": "3.1.2", "25": "3.9.2", "26": "3.9.2", "29": "3.2.4", "30": "3.1.2",
+    "32": "3.1.2", "33": "3.1.2", "34": "3.1.2", "35": "3.1.5", "36": "3.1.5",
+    "40": "3.5.2", "41": "3.5.2", "50": "3.1.2", "60": "3.1.2", "70": "3.1.2",
+    "75": "3.1.2", "77": "3.1.2", "80": "3.1.2", "90": "3.1.2", "98": "3.1.2",
 }
 SERVICE_NAMES = {
     "01": "Cobrança", "03": "Boleto de Pagamento Eletrônico", "04": "Conciliação Bancária",

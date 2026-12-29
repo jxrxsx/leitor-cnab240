@@ -267,10 +267,15 @@ export function parseCnab(text, catalog = CATALOG) {
     if (!lot.header) addIssue(lot.records[0] ? lot.records[0].lineNumber : 0, 'error', `Lote ${lot.numero} sem Header de Lote (tipo 1).`);
     if (!lot.trailer) addIssue(lot.records[lot.records.length - 1] ? lot.records[lot.records.length - 1].lineNumber : 0, 'warn', `Lote ${lot.numero} sem Trailer de Lote (tipo 5).`);
     if (lot.trailer) {
-      const informed = cut(lot.trailer.raw, 18, 23);
+      // A posição da quantidade de registros varia por serviço (ex.: 18-23 em
+      // pagamentos/cobrança, 171-176 no extrato de conciliação, 16-21 na consignação).
+      const countField = (lot.trailer.fields || []).find(
+        (f) => /qtde|qtd|quantidade/i.test(f.label) && /registros/i.test(f.label)
+      );
+      const informed = countField ? String(countField.value || '').trim() : '';
       const count = lot.records.length + (lot.header ? 1 : 0) + 1;
-      if (/^\d{6}$/.test(informed) && Number(informed) !== count) {
-        addIssue(lot.trailer.lineNumber, 'warn', `Trailer do lote ${lot.numero} informa ${informed} registros, mas o lote tem ${count}.`);
+      if (/^\d+$/.test(informed) && Number(informed) !== count) {
+        addIssue(lot.trailer.lineNumber, 'warn', `Trailer do lote ${lot.numero} informa ${Number(informed)} registros, mas o lote tem ${count}.`);
       }
     }
   }

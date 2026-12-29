@@ -3,93 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Leitor local de arquivos CNAB 240 (FEBRABAN).">
   <title>Leitor CNAB 240 · FEBRABAN</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo">240</span>
-      <div>
-        <h1>Leitor CNAB 240</h1>
-        <p>Layout Padrão FEBRABAN 240 posições · <span id="manual-version">V11.0</span></p>
-      </div>
-    </div>
-    <div class="actions">
-      <label class="btn primary" for="file-input">Abrir arquivo</label>
-      <input id="file-input" type="file" accept=".txt,.rem,.ret,.cnab,.240,text/plain" hidden>
-      <button id="sample-btn" class="btn" type="button">Carregar exemplo</button>
-    </div>
-  </header>
-
-  <main>
-    <section id="empty" class="empty">
-      <div class="dropzone" id="dropzone">
-        <div class="drop-icon" aria-hidden="true">⇧</div>
-        <h2>Arraste um arquivo CNAB 240 aqui</h2>
-        <p>ou clique em <strong>Abrir arquivo</strong>. O arquivo é lido no seu navegador e não é enviado para nenhum servidor.</p>
-        <p class="hint">Aceita arquivos de remessa e retorno (.txt, .rem, .ret, .cnab). Cada linha deve ter 240 posições.</p>
-      </div>
-    </section>
-
-    <section id="workspace" class="workspace hidden">
-      <aside class="sidebar">
-        <div id="summary" class="card summary"></div>
-        <div id="issues" class="card issues"></div>
-        <nav id="tree" class="card tree" aria-label="Registros do arquivo"></nav>
-      </aside>
-
-      <section class="content">
-        <div id="record-head" class="record-head"></div>
-
-        <div id="field-detail" class="card field-detail"></div>
-
-        <div class="card strip-card">
-          <div class="strip-toolbar">
-            <h2>Mapa de posições (1–240)</h2>
-            <div class="legend">
-              <span><i class="swatch num"></i>Numérico</span>
-              <span><i class="swatch alfa"></i>Alfanumérico</span>
-              <span><i class="swatch sel"></i>Selecionado</span>
-            </div>
-          </div>
-          <div class="strip-scroll" id="strip-scroll">
-            <div class="strip" id="strip">
-              <div class="ruler" id="ruler"></div>
-              <div class="chars" id="chars"></div>
-              <div class="blocks" id="blocks"></div>
-            </div>
-          </div>
-          <p class="strip-help">Clique em um bloco ou em um caractere para ver o campo. Os pontos (·) representam espaços em branco.</p>
-        </div>
-
-        <div class="card table-card">
-          <div class="table-head">
-            <h2>Campos do registro</h2>
-            <input id="field-filter" type="search" placeholder="Filtrar por campo, código ou conteúdo…" autocomplete="off">
-          </div>
-          <div class="table-wrap">
-            <table id="fields-table">
-              <thead>
-                <tr>
-                  <th>Campo</th>
-                  <th>Posição</th>
-                  <th>Descrição</th>
-                  <th>Conteúdo</th>
-                  <th>Formato</th>
-                  <th>Ref.</th>
-                </tr>
-              </thead>
-              <tbody id="fields-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-    </section>
-  </main>
-
-  <div id="toast" class="toast hidden" role="status"></div>
-
+  <div id="app"></div>
   <script type="module" src="src/app.js"></script>
 </body>
 </html>
